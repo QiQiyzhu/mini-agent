@@ -1,0 +1,48 @@
+[build-system]
+requires = ["setuptools==80.10.2"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mini-agent-runtime"
+version = "1.0.0"
+description = "A small, explicit tool-calling loop with SQLite sessions and safe retries"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+mini-agent = "mini_agent.__main__:entry_point"
+
+[project.optional-dependencies]
+dev = [
+    "coverage==7.18.1",
+    "mypy==1.19.1",
+    "ruff==0.15.10",
+]
+
+[tool.setuptools]
+packages = ["mini_agent"]
+
+[tool.ruff]
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "B", "UP", "SIM", "C4", "RUF100"]
+
+[tool.mypy]
+python_version = "3.11"
+files = ["mini_agent", "examples"]
+check_untyped_defs = true
+disallow_untyped_defs = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+warn_unreachable = true
+
+[tool.coverage.run]
+branch = true
+source = ["mini_agent"]
+
+[tool.coverage.report]
+fail_under = 95
+precision = 1
+show_missing = true
