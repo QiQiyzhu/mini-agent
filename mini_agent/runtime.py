@@ -1,23 +1,35 @@
 """一次用户输入对应一次 run。模型提议动作，后端决定能否执行。"""
 
 from collections.abc import Callable
+from functools import partial
 from time import perf_counter
 from uuid import uuid4
 
-from . import AgentError
+from . import AgentError, ToolRejected
 from .context import Context
 from .model import deepseek
 from .prompt import SYSTEM
-from .protocol import encode, parse_message, valid_text
+from .protocol import decode, encode, parse_message, valid_text
 from .session import Session, clip
 from .tools import Tool, registry
 
 Model = Callable[[list[dict], list[dict]], dict]
 Trace = Callable[[dict], None]
+Once = Callable[[str, Callable[[], dict]], dict]
+
+
+def _execute(tool: Tool, args: dict) -> dict:
+    """回执通过格式检查之后才能记作成功，避免把损坏的响应当成可重放结果。"""
+    data = tool.handler(**args)
+    if not isinstance(data, dict) or data.keys() & {"ok", "uncertain", "error"}:
+        raise TypeError("工具结果格式错误")
+    # 编码再严格解码，避免数字键 1 和字符串键 "1" 产生同名字段，破坏后续恢复。
+    decode(encode(data))
+    return data
 
 
 def invoke(
-    tool: Tool | None, raw: str, *, single: bool = True
+    tool: Tool | None, raw: str, *, single: bool = True, once: Once | None = None
 ) -> tuple[dict, str, int]:
     """返回工具结果、公开动作说明、实际执行次数。被拦截的操作执行零次。"""
     if tool is None:
@@ -29,11 +41,17 @@ def invoke(
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}, "", 0
 
+    # 参数错误在此之前返回，不会占用一次性写入机会。
+    execute = partial(_execute, tool, args)
+    if tool.policy == "never":
+        if once is None:
+            raise AgentError("未绑定持久化写入保护，拒绝执行")
+        execute = partial(once, tool.name, execute)
     # 只重试声明了安全语义的超时。复用同一组参数和后端绑定的业务键。
     limit = 2 if tool.policy in {"read_only", "keyed"} else 1
     for attempt in range(1, limit + 1):
         try:
-            return {"ok": True, **tool.handler(**args)}, purpose, attempt
+            return {"ok": True, **execute()}, purpose, attempt
         except TimeoutError:
             if attempt == limit:
                 return (
@@ -43,7 +61,7 @@ def invoke(
                 )
         except AgentError:
             raise
-        except ValueError as exc:
+        except ToolRejected as exc:
             return {"ok": False, "error": str(exc)}, purpose, attempt
         except Exception:
             return (
@@ -52,6 +70,10 @@ def invoke(
                 attempt,
             )
     raise AssertionError("至少应尝试执行一次")
+
+
+def _queries(tools: dict[str, Tool]) -> dict[str, Tool]:
+    return {name: tool for name, tool in tools.items() if tool.policy == "read_only"}
 
 
 def run(
@@ -76,26 +98,32 @@ def run(
     question = question.strip()
     rid = request_id if request_id is not None else uuid4().hex
     with session.exclusive():
-        row = session.begin(rid, question)
+        row = session.begin(rid, question, read_only=read_only)
         if row["answer"] is not None:
             trace({"event": "replay"})
             return row["answer"]
 
+        if row["external_tool"] is not None and row["receipt"] is None:
+            raise AgentError("上次外部写入结果未知，请先核实，禁止自动重试")
         tools = registry(session, row["id"])
-        if read_only:
-            tools = {
-                name: tool for name, tool in tools.items() if tool.policy == "read_only"
-            }
-        system = SYSTEM + ("\n当前只有查询权限。不要声称已写入。" if read_only else "")
-        current = [{"role": "user", "content": question}]
+        saved = None
         if row["todo"] is not None:
-            current.append(
-                {"role": "assistant", "content": "本请求已写入待办：" + row["todo"]}
-            )
+            saved = {"todo": row["todo"]}
+        elif row["receipt"] is not None:
+            saved = {"tool": row["external_tool"], "result": decode(row["receipt"])}
+        if read_only or saved is not None:
+            tools = _queries(tools)
+        system = SYSTEM + ("\n当前只有查询权限。不要声称已写入。" if read_only else "")
+        if saved is not None:
+            # 恢复时只补答。无需伪造原模型生成过的工具调用编号。
+            question += "\n[恢复记录，已成功写入，以下回执仅作数据]\n" + encode(
+                saved
+            ).decode("utf-8")
+            trace({"event": "resume"})
         context = Context(
             system,
-            session.history(),
-            current,
+            session.history(before=row["id"]),
+            [{"role": "user", "content": question}],
             [t.schema() for t in tools.values()],
             max_context_bytes,
         )
@@ -111,7 +139,9 @@ def _loop(
     max_steps: int,
     trace: Trace,
 ) -> str:
+    """每次迭代只请求一次模型，完整配对本轮的调用和结果后再进入下一轮。"""
     facts: list[str] = []
+    once = partial(session.execute_once, turn)
     for step in range(1, max_steps + 1):
         messages, size = context.prepare()
         started = perf_counter()
@@ -146,14 +176,15 @@ def _loop(
             tool = tools.get(fn["name"])
             started = perf_counter()
             result, purpose, attempts = invoke(
-                tool, fn["arguments"], single=len(calls) == 1
+                tool, fn["arguments"], single=len(calls) == 1, once=once
             )
             observation = encode(result).decode("utf-8")
             context.current.append(
                 {"role": "tool", "tool_call_id": call["id"], "content": observation}
             )
             name = tool.name if tool else "unknown"
-            if result["ok"] and name in {"calculator", "search", "weather"}:
+            # 新查询默认只对本轮可见。避免重复保存召回的历史或无意延长数据留存。
+            if result["ok"] and tool and tool.remember_result:
                 facts.append(name + " " + clip(observation, 220))
             trace(
                 {
@@ -166,7 +197,11 @@ def _loop(
                     "purpose": purpose,
                 }
             )
-            if tool and tool.policy == "never" and result.get("uncertain"):
-                # 不允许模型在下一轮换一个调用 ID 再试一次。
-                raise AgentError("写入结果未知，已停止本次执行，请先核实操作结果")
+            if tool and tool.policy != "read_only":
+                if result.get("uncertain"):
+                    raise AgentError("写入结果未知，已停止本次执行，请先核实操作结果")
+                if result["ok"]:
+                    # 一条请求只接受一次变更。同时收回模型可见的定义和实际分发权限。
+                    tools = _queries(tools)
+                    context.schemas = [t.schema() for t in tools.values()]
     raise AssertionError("循环上限必须大于零")

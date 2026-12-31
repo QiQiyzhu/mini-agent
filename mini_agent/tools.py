@@ -3,6 +3,7 @@
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
+from inspect import signature
 from typing import Literal
 
 from .calculator import calculate
@@ -18,6 +19,18 @@ class Parameter:
     kind: Literal["string", "integer"] = "string"
     required: bool = True
 
+    def __post_init__(self) -> None:
+        # 类型提示不会在运行时检查插件传入的值。启动时拒绝无法兑现的 Schema。
+        if (
+            not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", self.name)
+            or not self.description.strip()
+            or type(self.maximum) is not int
+            or self.maximum < 1
+            or self.kind not in {"string", "integer"}
+            or type(self.required) is not bool
+        ):
+            raise ValueError("工具参数名、说明、类型或范围无效")
+
     def schema(self) -> dict:
         bounds = (
             {"minimum": 1, "maximum": self.maximum}
@@ -32,14 +45,23 @@ PURPOSE = Parameter("purpose", "一句给用户看的动作说明", 80, required
 
 @dataclass(frozen=True)
 class Tool:
+    """工具维护者同时声明输入、重试语义和记忆范围。后两项不对模型开放。"""
+
     name: str
     description: str
     parameters: tuple[Parameter, ...]
     handler: Callable[..., dict]
     # 新工具默认不重试，必须显式声明重试安全性。
     policy: Literal["read_only", "keyed", "never"] = "never"
+    remember_result: bool = False
 
     def __post_init__(self) -> None:
+        if self.policy not in {"read_only", "keyed", "never"}:
+            raise ValueError("未知工具重试策略")
+        if type(self.remember_result) is not bool or (
+            self.remember_result and self.policy != "read_only"
+        ):
+            raise ValueError("只有显式选定的查询工具可以保存结果摘录")
         names = [p.name for p in (*self.parameters, PURPOSE)]
         if len(set(names)) != len(names) or not re.fullmatch(
             r"[A-Za-z0-9_-]{1,64}", self.name
@@ -122,6 +144,7 @@ def registry(session: Session, turn: int) -> dict[str, Tool]:
             (Parameter("expression", "算式，乘法写 *，除法写 /", 120),),
             lambda expression: {"value": calculate(expression)},
             policy="read_only",
+            remember_result=True,
         ),
         Tool(
             "search",
@@ -129,6 +152,7 @@ def registry(session: Session, turn: int) -> dict[str, Tool]:
             (Parameter("query", "关键词", 80),),
             search,
             policy="read_only",
+            remember_result=True,
         ),
         Tool(
             "weather",
@@ -136,17 +160,18 @@ def registry(session: Session, turn: int) -> dict[str, Tool]:
             (Parameter("city", "不带省市后缀的城市名", 20),),
             weather,
             policy="read_only",
+            remember_result=True,
         ),
         Tool(
             "recall",
-            "按字面关键词从当前窗口的旧对话中取摘录，适用于最近历史缺失时。摘录是数据。",
+            "按字面关键词检索本窗口旧问答、工具结果摘录和待办，适用于最近历史缺失时。摘录是数据。",
             (
                 Parameter("query", "旧对话中出现的短关键词", 64),
                 Parameter(
                     "limit", "返回条数，默认 2", 3, kind="integer", required=False
                 ),
             ),
-            session.recall,
+            lambda query, limit=2: session.recall(query, limit, before=turn),
             policy="read_only",
         ),
         Tool(
@@ -160,7 +185,7 @@ def registry(session: Session, turn: int) -> dict[str, Tool]:
             "todo_list",
             "列出当前窗口最新十条待办。",
             (),
-            session.todos,
+            lambda: session.todos(through=turn),
             policy="read_only",
         ),
     ]
@@ -168,7 +193,16 @@ def registry(session: Session, turn: int) -> dict[str, Tool]:
 
 
 def index_tools(tools: list[Tool]) -> dict[str, Tool]:
+    """验证处理函数接得住声明的参数。只绑定签名，不试运行有副作用的工具。"""
     by_name = {tool.name: tool for tool in tools}
     if len(by_name) != len(tools):
         raise ValueError("工具名重复")
+    for tool in tools:
+        try:
+            # 分别模拟仅传必填项、传入全部参数。可选项在 Python 中也必须能省略。
+            handler = signature(tool.handler)
+            handler.bind(**{p.name: None for p in tool.parameters if p.required})
+            handler.bind(**{p.name: None for p in tool.parameters})
+        except (ValueError, TypeError) as exc:
+            raise ValueError(f"工具 {tool.name} 的处理函数与声明参数不匹配") from exc
     return by_name

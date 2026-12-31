@@ -1,5 +1,6 @@
 import json
 import unittest
+from functools import partial
 from unittest.mock import Mock, patch
 
 from mini_agent import AgentError
@@ -7,25 +8,7 @@ from mini_agent.protocol import parse_message
 from mini_agent.runtime import invoke, run
 from mini_agent.session import Session
 from mini_agent.tools import Tool
-
-
-def call(name, args, cid="a"):
-    return {
-        "id": cid,
-        "type": "function",
-        "function": {
-            "name": name,
-            "arguments": json.dumps(args) if isinstance(args, dict) else args,
-        },
-    }
-
-
-def use(*calls):
-    return {"role": "assistant", "content": None, "tool_calls": list(calls)}
-
-
-def answer(text):
-    return {"role": "assistant", "content": text}
+from tests.messages import answer, call, use
 
 
 class RuntimeTests(unittest.TestCase):
@@ -164,13 +147,22 @@ class RuntimeTests(unittest.TestCase):
 
     def test_unknown_retry_policy_fails_closed_and_errors_hide_detail(self):
         for error in (TimeoutError(), RuntimeError("internal trace")):
+            turn = self.s.begin(type(error).__name__, "测试")["id"]
             handler = Mock(side_effect=error)
             result, _, count = invoke(
-                Tool("custom", "示例", (), handler, "never"), "{}"
+                Tool("custom", "示例", (), handler, "never"),
+                "{}",
+                once=partial(self.s.execute_once, turn),
             )
             self.assertEqual(count, 1)
             self.assertFalse(result["ok"])
             self.assertNotIn("internal trace", str(result))
+
+    def test_nonrepeatable_tool_requires_a_durable_guard(self):
+        handler = Mock(return_value={"id": "demo"})
+        with self.assertRaisesRegex(AgentError, "保护"):
+            invoke(Tool("send", "示例", (), handler), "{}")
+        handler.assert_not_called()
 
     def test_bad_envelopes_never_execute(self):
         valid = call("todo_add", {"text": "错误"})
@@ -205,7 +197,12 @@ class RuntimeTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(AgentError):
                 parse_message(bad)
         fail = Mock(side_effect=TimeoutError())
-        result, _, count = invoke(Tool("pay", "模拟无幂等保障的操作", (), fail), "{}")
+        turn = self.s.begin("r", "测试")["id"]
+        result, _, count = invoke(
+            Tool("pay", "模拟无幂等保障的操作", (), fail),
+            "{}",
+            once=partial(self.s.execute_once, turn),
+        )
         self.assertFalse(result["ok"])
         self.assertEqual(count, 1)
         fail.assert_called_once()
@@ -289,7 +286,16 @@ class RuntimeTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertEqual((handler.call_count, attempts), (2, 2))
         with self.assertRaises(AgentError):
-            invoke(Tool("read", "查询", (), Mock(side_effect=AgentError("中止"))), "{}")
+            invoke(
+                Tool(
+                    "read",
+                    "查询",
+                    (),
+                    Mock(side_effect=AgentError("中止")),
+                    "read_only",
+                ),
+                "{}",
+            )
 
     def test_text_protocol_rejects_unsafe_controls_and_invalid_unicode(self):
         for bad in ("\x1b[2J", "\ud800", "a\x00b", "\u202ehello"):

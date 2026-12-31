@@ -5,13 +5,15 @@ import sqlite3
 import subprocess
 import sys
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from mini_agent.__main__ import entry_point, main
 from mini_agent.demo import replay_model
+from mini_agent.session import Session
+from tests.messages import answer, call, use
 
 
 class CommandLineTests(unittest.TestCase):
@@ -65,6 +67,41 @@ class CommandLineTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn(expected, result.stdout)
 
+    def test_recovery_demo_traces_real_transitions_without_network_or_disk(self):
+        code, out, err = self.cli("--demo", "recovery", "--trace")
+        self.assertEqual(code, 0)
+        self.assertIn("模拟断线", out)
+        self.assertIn("['核对数量 391']", out)
+        events = [json.loads(line) for line in err.splitlines()]
+        self.assertEqual(
+            [e["event"] for e in events],
+            ["model", "tool", "model", "tool", "resume", "model", "final", "replay"],
+        )
+        self.assertEqual(
+            [e["tool"] for e in events if e["event"] == "tool"],
+            ["calculator", "todo_add"],
+        )
+        self.assertNotIn("核对数量", err)
+        self.assertEqual(self.cli("--demo", "-m", "不要忽略输入")[0], 2)
+        self.assertFalse(self.db.exists())
+        self.conn.assert_not_called()
+
+    def test_windows_demo_is_offline_and_comes_back_to_each_window(self):
+        from examples.windows import demonstrate
+
+        with redirect_stdout(io.StringIO()) as out:
+            demonstrate(str(self.db))
+        self.conn.assert_not_called()
+        transcript = out.getvalue()
+        self.assertIn("压测", transcript)
+        self.assertIn("出门带伞", transcript)
+        for win, note, excluded in [("1", "带伞", "压测"), ("2", "周报", "带伞")]:
+            with closing(Session(str(self.db), "A", win)) as session:
+                self.assertEqual(len(session.todos()["items"]), 1)
+                self.assertIn(note, session.todos()["items"][0])
+                self.assertNotIn(excluded, str(session.history()))
+                self.assertEqual(len(session.history()), 6)
+
     def test_empty_window_is_rejected(self):
         self.assertEqual(self.cli("--session", "  ")[0], 2)
         self.conn.assert_not_called()
@@ -95,6 +132,161 @@ class CommandLineTests(unittest.TestCase):
         self.assertIn("OK", self.cli(*args)[1])
         self.assertIn("replay", self.cli(*args)[2])
         self.conn.assert_called_once()
+
+    def test_real_adapter_pairs_calls_and_withdraws_writes_after_success(self):
+        # 仅替换 HTTPS 连接，实际走参数解析、消息序列化、分发和落库。
+        os.environ["DEEPSEEK_API_KEY"] = "unit-test-only"
+        replies = [
+            use(
+                call(
+                    "calculator", {"expression": "17*23", "purpose": "计算数量"}, "math"
+                )
+            ),
+            use(call("todo_add", {"text": "核对数量 391"}, "save")),
+            answer("已记录"),
+        ]
+        self.response.read.side_effect = [
+            json.dumps(
+                {
+                    "choices": [
+                        {
+                            "message": msg,
+                            "finish_reason": "tool_calls"
+                            if "tool_calls" in msg
+                            else "stop",
+                        }
+                    ]
+                }
+            ).encode()
+            for msg in replies
+        ]
+        status, out, err = self.cli(
+            "--trace", "--request-id", "a", "-m", "计算 17×23 并记下结果"
+        )
+        self.assertEqual((status, out.strip()), (0, "已记录"))
+        first, second, last = [
+            json.loads(request.kwargs["body"])
+            for request in self.conn.return_value.request.call_args_list
+        ]
+        for payload in (first, second):
+            self.assertIn("todo_add", [t["function"]["name"] for t in payload["tools"]])
+            self.assertEqual(payload["tool_choice"], "auto")
+        self.assertNotIn("todo_add", [t["function"]["name"] for t in last["tools"]])
+        self.assertEqual(last["messages"][:-2], second["messages"])
+        self.assertEqual(second["messages"][:-2], first["messages"])
+        for payload, ident, result in (
+            (second, "math", {"ok": True, "value": "391"}),
+            (last, "save", {"ok": True, "created": True, "text": "核对数量 391"}),
+        ):
+            request, response = payload["messages"][-2:]
+            self.assertEqual(request["tool_calls"][0]["id"], ident)
+            self.assertEqual(response["tool_call_id"], ident)
+            self.assertEqual(json.loads(response["content"]), result)
+        for token in ("17*23", "计算数量", "391", "unit-test-only"):
+            self.assertNotIn(token, err)
+        with closing(Session(str(self.db), "local", "A")) as session:
+            self.assertEqual(session.todos()["items"], ["核对数量 391"])
+        del os.environ["DEEPSEEK_API_KEY"]
+        self.assertEqual(self.cli("--retry", "a")[:2], (0, out))
+        self.assertEqual(self.conn.call_count, 3)
+
+    def test_retry_completed_is_offline_and_scoped(self):
+        with closing(Session(str(self.db), "local", "A")) as session:
+            turn = session.begin("a", "问题", read_only=True)["id"]
+            session.finish(turn, "原答案", "")
+        code, out, err = self.cli("--trace", "--retry", "a")
+        self.assertEqual(code, 0)
+        self.assertIn("原答案", out)
+        self.assertIn("replay", err)
+        for extra in [
+            ("--user", "other"),
+            ("--session", "B"),
+            ("-m", "替换"),
+            ("--demo",),
+            ("--read-only",),
+        ]:
+            code, out, _ = self.cli("--retry", "a", *extra)
+            self.assertEqual(code, 2)
+            self.assertNotIn("原答案", out)
+        self.conn.assert_not_called()
+
+    def test_retry_pending_uses_saved_question_and_permissions(self):
+        with closing(Session(str(self.db), "local", "A")) as session:
+            session.begin("p", "只起草", read_only=True)
+        self.assertEqual(self.cli("--retry", "p")[0], 1)
+        self.conn.assert_not_called()
+        os.environ["DEEPSEEK_API_KEY"] = "unit-test-only"
+        self.response.read.return_value = b'{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"OK"}}]}'
+        self.assertEqual(self.cli("--retry", "p")[0], 0)
+        sent = json.loads(self.conn.return_value.request.call_args.kwargs["body"])
+        self.assertEqual(sent["messages"][-1]["content"], "只起草")
+        self.assertNotIn("todo_add", [t["function"]["name"] for t in sent["tools"]])
+
+    def test_pending_is_offline_scoped_and_omits_content(self):
+        with closing(Session(str(self.db), "local", "A")) as session:
+            old = session.begin("old", "已完成")["id"]
+            session.finish(old, "旧答案", "")
+            session.begin("只读", "问题正文", read_only=True)
+            saved = session.begin("new", "新问题")["id"]
+            session.add_todo(saved, "待办正文")
+        for user, window in [("local", "B"), ("another", "A")]:
+            with closing(Session(str(self.db), user, window)) as other:
+                other.begin("elsewhere", "别处的问题")
+        code, out, err = self.cli("--pending", "--trace", "--explain")
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(
+            json.loads(out),
+            [
+                {
+                    "request_id": "new",
+                    "read_only": False,
+                    "todo_saved": True,
+                    "needs_review": False,
+                },
+                {
+                    "request_id": "只读",
+                    "read_only": True,
+                    "todo_saved": False,
+                    "needs_review": False,
+                },
+            ],
+        )
+        self.assertEqual(json.loads(self.cli("--session", "empty", "--pending")[1]), [])
+        self.conn.assert_not_called()
+
+    def test_pending_refuses_conflicting_modes_and_missing_file(self):
+        for extra in [
+            ("--retry", "r"),
+            ("--demo",),
+            ("--request-id", "r"),
+            ("-m", "篡改"),
+            ("--read-only",),
+        ]:
+            with self.subTest(extra=extra):
+                code, _, err = self.cli("--pending", *extra)
+                self.assertEqual(code, 2)
+                self.assertIn("--pending", err)
+        self.assertIn("--db", self.cli("--pending")[2])
+        self.assertIn("--db", self.cli("--retry", "r")[2])
+        self.assertFalse(self.db.exists())
+        self.conn.assert_not_called()
+
+    def test_recover_generated_id_after_failure_and_then_replay(self):
+        os.environ["DEEPSEEK_API_KEY"] = "unit-test-only"
+        self.response.status = 503
+        self.assertEqual(self.cli("-m", "帮我计算")[0], 1)
+        del os.environ["DEEPSEEK_API_KEY"]
+        [item] = json.loads(self.cli("--pending")[1])
+        rid = item["request_id"]
+        self.assertRegex(rid, r"^[0-9a-f]{32}$")
+        os.environ["DEEPSEEK_API_KEY"] = "unit-test-only"
+        self.response.status = 200
+        self.response.read.return_value = b'{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"391"}}]}'
+        self.assertEqual(self.cli("--retry", rid)[:2], (0, "391\n"))
+        del os.environ["DEEPSEEK_API_KEY"]
+        self.assertEqual(json.loads(self.cli("--pending")[1]), [])
+        self.assertEqual(self.cli("--retry", rid)[:2], (0, "391\n"))
+        self.assertEqual(self.conn.call_count, 2)
 
     def test_short_interactive_session_reopened(self):
         os.environ["DEEPSEEK_API_KEY"] = "unit-test-only"

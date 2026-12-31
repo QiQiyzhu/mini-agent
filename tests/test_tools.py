@@ -58,3 +58,45 @@ class ToolTests(unittest.TestCase):
     def test_duplicate_tool_names_are_rejected_before_dispatch(self):
         with self.assertRaisesRegex(ValueError, "工具名重复"):
             index_tools([self.tools["search"], self.tools["search"]])
+
+    def test_model_cannot_grant_retry_or_memory_permissions(self):
+        query = self.tools["calculator"]
+        self.assertTrue(query.remember_result)
+        self.assertFalse(self.tools["recall"].remember_result)
+        for field in ("policy", "remember_result"):
+            with self.assertRaises(ValueError):
+                query.parse(json.dumps({"expression": "17*23", field: True}))
+        with self.assertRaisesRegex(ValueError, "查询"):
+            Tool("submit", "演示", (), lambda: {}, remember_result=True)
+
+    def test_registration_catches_signature_drift_before_any_call(self):
+        for param, handler in [
+            (Parameter("city", "城市", 20), lambda place: {}),
+            (Parameter("city", "城市", 20, required=False), lambda city: {}),
+            (Parameter("city", "城市", 20), lambda city, /: {}),
+        ]:
+            with (
+                self.subTest(handler=handler),
+                self.assertRaisesRegex(ValueError, "city_lookup"),
+            ):
+                index_tools([Tool("city_lookup", "按城市查询", (param,), handler)])
+        tool = Tool(
+            "city_lookup",
+            "示例",
+            (Parameter("city", "城市", 20, required=False),),
+            lambda city="广州": {},
+        )
+        self.assertIn("city_lookup", index_tools([tool]))
+
+    def test_developer_parameter_errors_fail_at_registration(self):
+        for params in [
+            {"name": "bad name"},
+            {"kind": "int"},
+            {"maximum": 0},
+            {"maximum": True},
+            {"required": 1},
+            {"description": " "},
+        ]:
+            args = {"name": "q", "description": "关键词", "maximum": 10}
+            with self.subTest(params=params), self.assertRaises(ValueError):
+                Parameter(**(args | params))

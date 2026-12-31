@@ -2,14 +2,15 @@
 
 import json
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from mini_agent import AgentError
 from mini_agent.context import Context
 from mini_agent.protocol import encode
 from mini_agent.runtime import run
 from mini_agent.session import Session
-from mini_agent.tools import registry
+from mini_agent.tools import Tool, registry
+from tests.messages import answer, call, use
 
 
 class MemoryTests(unittest.TestCase):
@@ -74,6 +75,50 @@ class MemoryTests(unittest.TestCase):
                 recall.parse(json.dumps({"query": "x", "limit": bad}))
         with self.assertRaises(ValueError):
             recall.parse('{"query":"x","window":"B"}')
+
+    def test_evicted_todo_and_tool_facts_are_searchable_with_turn_boundary(self):
+        turn = self.s.begin("old", "查完记一条")["id"]
+        self.s.add_todo(turn, "核对编号 BX-417")
+        self.s.finish(turn, "记好了", 'calculator {"value":"391"}')
+        for index in range(9):
+            self.save(index, "继续", "好")
+        self.assertNotIn("BX-417", str(self.s.history()))
+        earlier = self.s.begin("retry", "查昨天的编号")["id"]
+        later = self.s.begin("later", "稍后")["id"]
+        self.s.add_todo(later, "后来出现的 BX-417")
+        self.s.finish(later, "已存", "后续 391")
+        read = registry(self.s, earlier)["recall"].handler
+        for term in ("BX-417", "391"):
+            [hit] = read(term)["matches"]
+            self.assertIn(term, hit)
+            self.assertLessEqual(len(hit), 240)
+        self.assertEqual(self.s.recall("后续")["matches"][0].count("后续"), 1)
+
+    def test_new_tool_has_explicit_memory_policy(self):
+        tools = {
+            "status": Tool(
+                "status",
+                "通用状态",
+                (),
+                lambda: {"value": "status-402"},
+                "read_only",
+                remember_result=True,
+            ),
+            "probe": Tool(
+                "probe", "临时结果", (), lambda: {"value": "probe-903"}, "read_only"
+            ),
+        }
+        model = Mock(
+            side_effect=[
+                use(call("status", {}, "s"), call("probe", {}, "p")),
+                answer("已查询"),
+            ]
+        )
+        with patch("mini_agent.runtime.registry", return_value=tools):
+            run(self.s, "查两项", model=model)
+        self.assertIn("probe-903", str(model.call_args.args[0]))
+        self.assertEqual(self.s.recall("probe-903")["matches"], [])
+        self.assertIn("status-402", self.s.recall("status-402")["matches"][0])
 
     def test_byte_budget_removes_whole_pairs_and_keeps_current_tool_group(self):
         old = [
